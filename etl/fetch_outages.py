@@ -57,6 +57,12 @@ PAGE_SIZE = 200         # the API returns at most 200 documents per request
 DROPPED_STATUS = {"A09", "A13"}  # cancelled, withdrawn
 MAX_UNIT_MW = 5000      # no Italian unit is anywhere near this
 BAD_REQUEST_RETRY_SECONDS = 60  # ENTSO-E sometimes answers 400 to a valid request while it is struggling
+# A 400 whose reason is ENTSO-E's own backend failing ("An unexpected error
+# occurred: I/O error on POST request for ...") is retried more times, waiting
+# 60, 120, 240 and 480 s: on 8 Dec 2026 it hit random windows and two full
+# rebuilds died 40 minutes in.  Any other 400 is still retried once.
+BACKEND_ERROR_RETRIES = 4
+BACKEND_ERROR_MARKERS = ("unexpected error", "I/O error")
 STEP = timedelta(minutes=15)
 RESOLUTIONS = ("quarter_hourly", "hourly", "daily")
 
@@ -126,7 +132,7 @@ def download(token, start_date, end_date):
         while window_start <= end_date:
             window_end = min(window_start + timedelta(days=WINDOW_DAYS - 1), end_date)
             offset = 0
-            retried = False
+            retries = 0
             while True:
                 try:
                     root = request_entsoe(token, {
@@ -140,12 +146,16 @@ def download(token, start_date, end_date):
                     status = error.response.status_code if error.response is not None else None
                     reason = entsoe_reason(error.response.text if error.response is not None else "")
                     print(f"  {zone} {window_start} offset {offset}: HTTP {status}: {reason}")
-                    # A 400 is retried once; after that the run fails (a skipped
+                    # A 400 is retried (once, or a few times when ENTSO-E's
+                    # backend failed); after that the run fails (a skipped
                     # window would read as "no outages").
-                    if status == 400 and not retried:
-                        retried = True
-                        print(f"    Retrying in {BAD_REQUEST_RETRY_SECONDS}s...")
-                        time.sleep(BAD_REQUEST_RETRY_SECONDS)
+                    backend = any(m.lower() in reason.lower() for m in BACKEND_ERROR_MARKERS)
+                    allowed = BACKEND_ERROR_RETRIES if backend else 1
+                    if status == 400 and retries < allowed:
+                        wait = BAD_REQUEST_RETRY_SECONDS * 2 ** retries
+                        retries += 1
+                        print(f"    Retrying in {wait}s ({retries}/{allowed})...")
+                        time.sleep(wait)
                         continue
                     raise
                 docs = [] if root is None else [
